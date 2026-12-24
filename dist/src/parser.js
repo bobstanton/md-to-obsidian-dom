@@ -77,6 +77,12 @@ class Parser {
                 i++; // Skip closing fence
                 continue;
             }
+            if (line.trim().startsWith('<!--')) {
+                while (i < lines.length && !lines[i].includes('-->'))
+                    i++;
+                i++;
+                continue;
+            }
             // Check for HTML block
             if (line.trim().startsWith('<') && !line.trim().startsWith('<http')) {
                 const htmlLines = [line];

@@ -40,16 +40,6 @@ const url_1 = require("url");
 const Prism = __importStar(require("prismjs"));
 const preprocessor_1 = require("./preprocessor");
 const parser_1 = require("./parser");
-/**
- * Generates TypeScript code from parsed help pages
- * Output uses Obsidian's DOM API (createEl, createDiv, createSpan, etc.)
- *
- * Features:
- * - Semantic variable naming for better readability
- * - Source map comments linking back to markdown
- * - Error boundaries around dynamic content
- * - Inline RenderContext type (no runtime dependency)
- */
 class Generator {
     constructor(config) {
         this.warnings = [];
@@ -64,32 +54,22 @@ class Generator {
         this.preprocessor = new preprocessor_1.Preprocessor(config.inputDir);
         this.parser = new parser_1.Parser();
     }
-    /**
-     * Generate TypeScript files for all markdown files in input directory
-     */
     async generateAll() {
         this.highlightGrammar = await this.loadHighlightGrammar();
         const files = await fs.promises.readdir(this.config.inputDir);
         const mdFiles = files.filter(f => f.endsWith('.md'));
-        // Ensure output directory exists
         await fs.promises.mkdir(this.config.outputDir, { recursive: true });
-        // First pass: collect all page IDs for validation
         for (const file of mdFiles) {
             const filePath = path.join(this.config.inputDir, file);
             const result = await this.preprocessor.processFile(filePath);
             this.allPageIds.add(result.meta.id);
         }
-        // Second pass: generate files with validation
         for (const file of mdFiles) {
             await this.generateFile(file);
         }
-        // Generate shared types file
         await this.generateTypesFile();
-        // Generate CSS file
         await this.generateCssFile();
-        // Generate index file
         await this.generateIndex(mdFiles);
-        // Report warnings
         if (this.warnings.length > 0) {
             console.log(`\nValidation warnings:`);
             for (const warning of this.warnings) {
@@ -99,9 +79,6 @@ class Generator {
         }
         return this.warnings;
     }
-    /**
-     * Generate TypeScript for a single markdown file
-     */
     async generateFile(filename) {
         this.varCounters = {};
         const filePath = path.join(this.config.inputDir, filename);
@@ -123,22 +100,16 @@ class Generator {
         await fs.promises.writeFile(outputPath, code, 'utf-8');
         console.log(`Generated: ${outputFilename}`);
     }
-    /**
-     * Generate the TypeScript code for a help page
-     */
     generatePageCode(page, dynamicKeys, linkedPages, sourceFile) {
         const prefix = this.config.classPrefix;
-        // Generate body code first to detect if ctx is used
         const bodyLines = [];
         for (const node of page.nodes) {
             const nodeCode = this.generateNodeCode(node, prefix, 'container');
             bodyLines.push(...nodeCode.map(l => '  ' + l));
         }
-        // Check if ctx is used in the generated code
         const bodyCode = bodyLines.join('\n');
         const ctxUsed = bodyCode.includes('ctx.');
         const ctxParam = ctxUsed ? 'ctx' : '_ctx';
-        // Check if MarkdownRenderer is used (for ``` code blocks)
         const usesMarkdownRenderer = bodyCode.includes('MarkdownRenderer.render');
         const usesPrismTokenRenderer = bodyCode.includes('renderPrismCode');
         const lines = [];
@@ -178,9 +149,6 @@ class Generator {
         }
         return lines.join('\n');
     }
-    /**
-     * Generate code for a single node
-     */
     generateNodeCode(node, prefix, parentVar) {
         const lines = [];
         switch (node.type) {
@@ -202,36 +170,34 @@ class Generator {
                 lines.push(...this.generateTableCode(node, prefix, parentVar));
                 break;
             case 'codeBlock': {
-                // ~~~ fences have "display:" prefix - render with visible fence markers (source/edit mode style)
-                // ``` fences have no prefix - use MarkdownRenderer to invoke actual code block processor
                 const isDisplayMode = node.language.startsWith('display:');
                 const language = isDisplayMode ? node.language.slice('display:'.length) : node.language;
                 if (isDisplayMode) {
-                    // Display mode (~~~ fence): render with visible fence markers like live preview
-                    // Do not use language-X classes here: Obsidian scans language classes
-                    // for code block processors. Prism tokens are emitted as DOM text
-                    // nodes and spans so plugin review does not flag HTML assignment.
                     const varName = this.getSemanticVar('codeBlock');
                     const codeVarName = this.getSemanticVar('code');
                     lines.push(`const ${varName} = ${parentVar}.createEl('pre', { cls: 'HyperMD-codeblock HyperMD-codeblock-bg display-only' });`);
                     lines.push(`${varName}.createSpan({ cls: '${prefix}-fence cm-formatting', text: ${JSON.stringify('```' + language + '\n')} });`);
-                    lines.push(`const ${codeVarName} = ${varName}.createEl('code');`);
                     const grammar = this.highlightGrammar?.covers(language)
                         ? this.highlightGrammar.grammarFor?.(language) ?? this.highlightGrammar.grammar
                         : undefined;
                     if (grammar) {
-                        // The source and grammar are both known now, so tokenize here and
-                        // emit static spans: the page then needs no runtime Prism state.
                         const tokens = Prism.tokenize(node.content, grammar);
-                        lines.push(...this.generateStaticTokenCode(tokens, codeVarName));
+                        const tokenLines = this.generateStaticTokenCode(tokens, codeVarName);
+                        if (tokenLines.length === 0) {
+                            lines.push(`${varName}.createEl('code');`);
+                        }
+                        else {
+                            lines.push(`const ${codeVarName} = ${varName}.createEl('code');`);
+                            lines.push(...tokenLines);
+                        }
                     }
                     else {
+                        lines.push(`const ${codeVarName} = ${varName}.createEl('code');`);
                         lines.push(`renderPrismCode(${codeVarName}, ${JSON.stringify(node.content)}, ${JSON.stringify(language)});`);
                     }
                     lines.push(`${varName}.createSpan({ cls: '${prefix}-fence cm-formatting', text: ${JSON.stringify('\n```')} });`);
                 }
                 else {
-                    // Normal mode (``` fence): use MarkdownRenderer to invoke actual code block processor
                     const varName = this.getSemanticVar('codeBlock');
                     const codeBlockMarkdown = '```' + language + '\n' + node.content + '\n```';
                     lines.push(`const ${varName} = ${parentVar}.createDiv();`);
@@ -260,17 +226,10 @@ class Generator {
         }
         return lines;
     }
-    /**
-     * Load the optional --grammar module. Accepts a default export or named
-     * exports; validates the contract so a broken module fails the build
-     * loudly instead of silently emitting unhighlighted pages.
-     */
     async loadHighlightGrammar() {
         if (!this.config.grammarPath)
             return null;
         const url = (0, url_1.pathToFileURL)(path.resolve(this.config.grammarPath)).href;
-        // Native dynamic import, shielded from tsc's CommonJS downleveling
-        // (which would turn it into a require() that cannot load file: URLs).
         const dynamicImport = new Function('specifier', 'return import(specifier)');
         const imported = await dynamicImport(url);
         const module = (imported.default ?? imported);
@@ -281,10 +240,6 @@ class Generator {
         }
         return module;
     }
-    /**
-     * Emit static DOM code for a Prism token stream: the build-time mirror of
-     * the runtime appendPrismTokens helper, producing identical markup.
-     */
     generateStaticTokenCode(tokens, parentVar) {
         const lines = [];
         for (const token of tokens) {
@@ -357,9 +312,6 @@ class Generator {
             '}',
         ];
     }
-    /**
-     * Generate code for inline content in a container
-     */
     generateInlineContainerCode(children, prefix, parentVar, tag, cls, context) {
         const lines = [];
         const varName = this.getSemanticVar(context);
@@ -369,9 +321,6 @@ class Generator {
         }
         return lines;
     }
-    /**
-     * Generate code for inline nodes
-     */
     generateInlineCode(node, prefix, parentVar) {
         const lines = [];
         switch (node.type) {
@@ -410,9 +359,6 @@ class Generator {
         }
         return lines;
     }
-    /**
-     * Generate code for an image
-     */
     generateImageCode(node, prefix, parentVar) {
         const lines = [];
         const attrs = [
@@ -425,9 +371,6 @@ class Generator {
         lines.push(`${parentVar}.createEl('img', { cls: '${prefix}-image', attr: { ${attrs.join(', ')} } });`);
         return lines;
     }
-    /**
-     * Generate code for a list (with nested list support)
-     */
     generateListCode(node, prefix, parentVar) {
         const lines = [];
         const tag = node.ordered ? 'ol' : 'ul';
@@ -445,9 +388,6 @@ class Generator {
         }
         return lines;
     }
-    /**
-     * Generate code for a blockquote
-     */
     generateBlockquoteCode(node, prefix, parentVar) {
         const lines = [];
         const blockquoteVar = this.getSemanticVar('quote');
@@ -457,24 +397,15 @@ class Generator {
         }
         return lines;
     }
-    /**
-     * Generate code for a callout
-     * Uses Obsidian's native callout structure for proper styling
-     */
     generateCalloutCode(node, prefix, parentVar) {
         const lines = [];
         const calloutVar = this.getSemanticVar('callout');
         const calloutType = node.calloutType.toLowerCase();
-        // Create callout container with Obsidian's native structure
-        // data-callout attribute is required for Obsidian's CSS to apply
         lines.push(`const ${calloutVar} = ${parentVar}.createDiv({ cls: 'callout', attr: { 'data-callout': ${JSON.stringify(calloutType)}, 'data-callout-metadata': '', 'data-callout-fold': '' } });`);
-        // Create header with Obsidian's structure
         const headerVar = this.getSemanticVar('header');
         lines.push(`const ${headerVar} = ${calloutVar}.createDiv({ cls: 'callout-title', attr: { dir: 'auto' } });`);
-        // Add icon container
         const iconVar = this.getSemanticVar('icon');
         lines.push(`const ${iconVar} = ${headerVar}.createDiv({ cls: 'callout-icon' });`);
-        // Map callout types to Lucide icon names
         const iconMap = {
             note: 'pencil',
             tip: 'flame',
@@ -503,14 +434,10 @@ class Generator {
         }
         return lines;
     }
-    /**
-     * Generate code for a table
-     */
     generateTableCode(node, prefix, parentVar) {
         const lines = [];
         const wrapperVar = this.getSemanticVar('tableWrapper');
         const tableVar = this.getSemanticVar('table');
-        // Wrap table in scrollable container for mobile responsiveness
         lines.push(`const ${wrapperVar} = ${parentVar}.createDiv({ cls: '${prefix}-table-wrapper' });`);
         lines.push(`const ${tableVar} = ${wrapperVar}.createEl('table', { cls: '${prefix}-table' });`);
         const theadVar = this.getSemanticVar('thead');
@@ -551,18 +478,12 @@ class Generator {
         }
         return lines;
     }
-    /**
-     * Generate code for a page link
-     */
     generateLinkCode(node, prefix, parentVar) {
         const lines = [];
         const text = node.text || node.pageId;
         lines.push(`${parentVar}.createSpan({ cls: '${prefix}-page-link', text: ${JSON.stringify(text)} });`);
         return lines;
     }
-    /**
-     * Generate the shared types file
-     */
     async generateTypesFile() {
         const lines = [];
         lines.push('// Auto-generated by md-to-obsidian-dom');
@@ -584,9 +505,6 @@ class Generator {
         await fs.promises.writeFile(typesPath, lines.join('\n'), 'utf-8');
         console.log(`Generated: types${this.config.outputExtension}`);
     }
-    /**
-     * Generate CSS file with styles for generated help content
-     */
     async generateCssFile() {
         const prefix = this.config.classPrefix;
         const css = `/* Auto-generated by md-to-obsidian-dom */
@@ -607,9 +525,6 @@ class Generator {
         await fs.promises.writeFile(cssPath, css, 'utf-8');
         console.log('Generated: styles.generated.css');
     }
-    /**
-     * Generate index file that exports all pages
-     */
     async generateIndex(mdFiles) {
         const lines = [];
         const pages = [];
@@ -640,31 +555,21 @@ class Generator {
         lines.push('}');
         lines.push('');
         lines.push('export function getAllPageIds(): PageId[] {');
-        lines.push('  return Object.keys(pages) as PageId[];');
+        lines.push(`  return [${pages.map(page => `${page.varName}.pageId`).join(', ')}];`);
         lines.push('}');
         const indexPath = path.join(this.config.outputDir, `index${this.config.outputExtension}`);
         await fs.promises.writeFile(indexPath, lines.join('\n'), 'utf-8');
         console.log(`Generated: index${this.config.outputExtension}`);
     }
-    /**
-     * Sanitize a string for use as a variable name
-     */
     sanitizeVarName(name) {
         return name.replace(/[^a-zA-Z0-9_]/g, '_').replace(/^(\d)/, '_$1');
     }
-    /**
-     * Generate a semantic variable name
-     */
     getSemanticVar(context) {
         const count = this.varCounters[context] ?? 0;
         this.varCounters[context] = count + 1;
         return count === 0 ? context : `${context}${count}`;
     }
-    /**
-     * Check if text contains inline formatting that needs parsing
-     */
     hasInlineFormatting(text) {
-        // Matches: bold (**), italic (* or _), strikethrough (~~), code (`), links ([...](...)), images (![), dynamic placeholders ({{dynamic:...}})
         return /\*\*|(?<!\*)\*(?!\*)|\b_|~~|`|\[.*\]\(.*\)|!\[|\{\{dynamic:|<br\s*\/?>/i.test(text);
     }
 }
